@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+import time
 import openpyxl
 import pandas as pd
 import streamlit as st
@@ -208,6 +209,7 @@ def cek_login_tim() -> bool:
     if st.session_state.get("autentikasi_berhasil"):
         return True
 
+    st.title("WEB RICO GANTENG")
     st.title("Auto-Input Laporan Bongkar Muat (PT. PBM)")
     st.info("Aplikasi ini dilindungi sandi tim. Masukkan sandi akses untuk melanjutkan.")
     with st.form("form_login_tim"):
@@ -218,7 +220,7 @@ def cek_login_tim() -> bool:
                 st.session_state["autentikasi_berhasil"] = True
                 st.rerun()
             else:
-                st.error("Sandi salah. Silakan periksa kembali atau hubungi admin tim.")
+                st.error("Sandi salah. Silakan periksa kembali atau hubungi Rico Ganteng.")
     return False
 
 
