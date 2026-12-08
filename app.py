@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import openpyxl
 import pandas as pd
 import streamlit as st
@@ -45,7 +46,7 @@ class DokumenKontainer(BaseModel):
 
 
 MAP_KONTAINER_PBM = {
-    # Dry
+    # Dry (DRY / GP / DC / HQ / HC)
     "20 DRY FULL": "Dry Full 20",
     "40 DRY FULL": "Dry Full 40",
     "40 HQ FULL": "Dry Full 40",
@@ -55,7 +56,11 @@ MAP_KONTAINER_PBM = {
     "45 HC FULL": "Dry Full 45",
     "20 DRY EMPTY": "Dry Empty 20",
     "40 DRY EMPTY": "Dry Empty 40",
+    "40 HQ EMPTY": "Dry Empty 40",
+    "40 HC EMPTY": "Dry Empty 40",
     "45 DRY EMPTY": "Dry Empty 45",
+    "45 HQ EMPTY": "Dry Empty 45",
+    "45 HC EMPTY": "Dry Empty 45",
     # Flat Rack (FR / FLT)
     "20 FR FULL": "Flat Rack Full 20",
     "40 FR FULL": "Flat Rack Full 40",
@@ -76,8 +81,10 @@ MAP_KONTAINER_PBM = {
     "20 OPT FULL": "Open Top Full 20",
     "40 OPT FULL": "Open Top Full 40",
     "45 OPT FULL": "Open Top Full 45",
+    "20 OT EMPTY": "Open Top Empty 20",
     "40 OT EMPTY": "Open Top Empty 40",
     "45 OT EMPTY": "Open Top Empty 45",
+    "20 OPT EMPTY": "Open Top Empty 20",
     "40 OPT EMPTY": "Open Top Empty 40",
     "45 OPT EMPTY": "Open Top Empty 45",
     # Reefer (RFR / RF / REF)
@@ -108,16 +115,10 @@ MAP_KONTAINER_PBM = {
     "45 TK FULL": "Isotank Full 45",
     "20 TNK EMPTY": "Isotank Empty 20",
     "20 TK EMPTY": "Isotank Empty 20",
-    "20 OT EMPTY": "Isotank Empty 20",
-    "20 OPT EMPTY": "Isotank Empty 20",
     "40 TNK EMPTY": "Isotank Empty 40",
     "40 TK EMPTY": "Isotank Empty 40",
-    "40 HQ EMPTY": "Isotank Empty 40",
-    "40 HC EMPTY": "Isotank Empty 40",
     "45 TNK EMPTY": "Isotank Empty 45",
     "45 TK EMPTY": "Isotank Empty 45",
-    "45 HQ EMPTY": "Isotank Empty 45",
-    "45 HC EMPTY": "Isotank Empty 45",
     # Over Dimension (OOG / FLTOOG / OTOOG)
     "20 OOG FULL": "Over Dimention (OOG) 20",
     "40 OOG FULL": "Over Dimention (OOG) 40",
@@ -140,6 +141,10 @@ MAP_KONTAINER_PBM = {
     "BREAKBULK": "Uncontainerized Cargo",
     "BBK": "Uncontainerized Cargo",
 }
+
+
+def bersihkan_teks(teks: str) -> str:
+    return " ".join(str(teks or "").split()).strip()
 
 
 def petakan_kode_kontainer(raw_kode: str) -> str:
@@ -173,12 +178,10 @@ def petakan_kode_kontainer(raw_kode: str) -> str:
     if kunci_norm in MAP_KONTAINER_PBM:
         return MAP_KONTAINER_PBM[kunci_norm]
 
-    # Deteksi otomatis semua variasi OOG (FLTOOG, FROOG, OTOOG, FLT OOG, dll.)
     size = next((t for t in tokens_norm if t in {"20", "40", "45"}), None)
     if size and any("OOG" in t or t == "OD" for t in tokens_norm):
         return f"Over Dimention (OOG) {size}"
 
-    # Deteksi otomatis Uncontainerized / Breakbulk
     if any(k in bersih for k in ["UNCONTAINER", "BREAKBULK", "BBK"]):
         return "Uncontainerized Cargo"
 
@@ -266,6 +269,9 @@ def proses_dokumen_ai(file_bytes: bytes, filename: str, api_key: str) -> dict:
     )
     data = json.loads(response.text)
 
+    for k in ["name_of_vessel", "voyage", "shipping_line", "arrival", "departure", "service"]:
+        data[k] = bersihkan_teks(data.get(k, ""))
+
     rekap = {}
     tot_disch_box = tot_disch_teus = 0
     tot_load_box = tot_load_teus = 0
@@ -320,7 +326,7 @@ def proses_dokumen_ai(file_bytes: bytes, filename: str, api_key: str) -> dict:
         "summary": {
             "Total Discharge": (tot_disch_box, tot_disch_teus),
             "Total Loading": (tot_load_box, tot_load_teus),
-            "Total Transhipment": (tot_trans_box, None),
+            "Total Transhipment": (tot_trans_box, tot_trans_teus),
             "Total Shifting Landed": (tot_shift_land_box, tot_shift_teus),
             "Total Shifting Unlanded": (tot_shift_unland_box, None),
             "Hatch Cover": (hatch_cover, None),
@@ -331,6 +337,20 @@ def proses_dokumen_ai(file_bytes: bytes, filename: str, api_key: str) -> dict:
 # ==========================================
 # 4. FUNGSI TULIS KE FILE EXCEL (.xlsx)
 # ==========================================
+def buat_nama_sheet_valid(vessel: str, voyage: str) -> str:
+    v_clean = bersihkan_teks(vessel)
+    voy_clean = bersihkan_teks(voyage)
+    if v_clean and voy_clean:
+        prefix = "" if v_clean.upper().startswith("MV") else "MV. "
+        nama = f"{prefix}{v_clean} V. {voy_clean}"
+    elif v_clean:
+        nama = v_clean
+    else:
+        return ""
+    nama = re.sub(r'[\\/*?:\[\]]', '', nama).strip()
+    return nama[:31]
+
+
 def isi_template_excel(hasil: dict, template_path: str, meta_manual: dict) -> bytes:
     wb = openpyxl.load_workbook(template_path)
     ws = wb["Template Master"] if "Template Master" in wb.sheetnames else wb.active
@@ -353,7 +373,17 @@ def isi_template_excel(hasil: dict, template_path: str, meta_manual: dict) -> by
             start_col = min(n_cols)
             break
 
-    hdr = {**hasil["header"], **{k: v for k, v in meta_manual.items() if v}}
+    hdr = {
+        **hasil["header"],
+        **{k: bersihkan_teks(v) for k, v in meta_manual.items() if bersihkan_teks(v)},
+    }
+
+    nama_sheet_baru = buat_nama_sheet_valid(
+        hdr.get("name_of_vessel", ""), hdr.get("voyage", "")
+    )
+    if nama_sheet_baru:
+        ws.title = nama_sheet_baru
+
     label_header = {
         "Name Of Vessel": hdr.get("name_of_vessel", ""),
         "Voyage": hdr.get("voyage", ""),
@@ -380,17 +410,18 @@ def isi_template_excel(hasil: dict, template_path: str, meta_manual: dict) -> by
             vals = hasil["rekap"][label_sel]
             for offset, field in enumerate(urutan_kolom, start=start_col):
                 angka = vals[field]
-                if field == "load_y" and vals["load_n"] > 0:
-                    ws.cell(row=row_idx, column=offset, value=angka)
-                else:
-                    ws.cell(row=row_idx, column=offset, value=angka if angka != 0 else None)
+                ws.cell(row=row_idx, column=offset, value=angka if angka != 0 else None)
+
+        elif label_sel == "GRAND TOTAL":
+            sel_bawah = ws.cell(row=row_idx + 1, column=start_col + 1)
+            if sel_bawah.data_type == "f":
+                sel_bawah.value = None
 
         elif label_sel in hasil["summary"]:
-            box_val, teus_val = hasil["summary"][label_sel]
-            if ws.cell(row=row_idx, column=start_col).data_type != "f":
-                ws.cell(row=row_idx, column=start_col, value=box_val)
-            if teus_val is not None and ws.cell(row=row_idx, column=start_col + 1).data_type != "f":
-                ws.cell(row=row_idx, column=start_col + 1, value=teus_val)
+            box_val, _ = hasil["summary"][label_sel]
+            sel_box = ws.cell(row=row_idx, column=start_col)
+            if sel_box.data_type != "f":
+                sel_box.value = box_val
 
     output_buffer = io.BytesIO()
     wb.save(output_buffer)
@@ -464,12 +495,12 @@ if "hasil_rbm" in st.session_state:
     hdr_ai = hasil["header"]
 
     st.info(
-        f"**Metadata Kapal:** `{vessel or hdr_ai.get('name_of_vessel') or '-'}` | "
-        f"**Voyage:** `{voyage or hdr_ai.get('voyage') or '-'}` | "
-        f"**Shipping Line:** `{shipping_line or hdr_ai.get('shipping_line') or '-'}` | "
-        f"**Arrival:** `{arrival or hdr_ai.get('arrival') or '-'}` | "
-        f"**Departure:** `{departure or hdr_ai.get('departure') or '-'}` | "
-        f"**Service:** `{service or hdr_ai.get('service') or '-'}`"
+        f"**Metadata Kapal:** `{bersihkan_teks(vessel) or hdr_ai.get('name_of_vessel') or '-'}` | "
+        f"**Voyage:** `{bersihkan_teks(voyage) or hdr_ai.get('voyage') or '-'}` | "
+        f"**Shipping Line:** `{bersihkan_teks(shipping_line) or hdr_ai.get('shipping_line') or '-'}` | "
+        f"**Arrival:** `{bersihkan_teks(arrival) or hdr_ai.get('arrival') or '-'}` | "
+        f"**Departure:** `{bersihkan_teks(departure) or hdr_ai.get('departure') or '-'}` | "
+        f"**Service:** `{bersihkan_teks(service) or hdr_ai.get('service') or '-'}`"
     )
 
     df_preview = pd.DataFrame.from_dict(hasil["rekap"], orient="index")
@@ -486,7 +517,7 @@ if "hasil_rbm" in st.session_state:
 
     if os.path.exists(template_file):
         excel_bytes = isi_template_excel(hasil, template_file, meta_manual)
-        nama_kapal_file = (vessel or hdr_ai.get("name_of_vessel") or "REPORT").replace(" ", "_")
+        nama_kapal_file = (bersihkan_teks(vessel) or hdr_ai.get("name_of_vessel") or "REPORT").replace(" ", "_")
         st.download_button(
             label="Download Hasil Laporan PBM (.xlsx)",
             data=excel_bytes,
