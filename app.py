@@ -46,6 +46,21 @@ class DokumenKontainer(BaseModel):
     grand_total_teus: int
 
 
+KATEGORI_PBM_URUT = [
+    "Dry Full 20", "Dry Full 40", "Dry Full 45",
+    "Dry Empty 20", "Dry Empty 40", "Dry Empty 45",
+    "Flat Rack Full 20", "Flat Rack Full 40", "Flat Rack Full 45",
+    "Flat Rack Empty 20", "Flat Rack Empty 40", "Flat Rack Empty 45",
+    "Open Top Full 20", "Open Top Full 40", "Open Top Full 45",
+    "Open Top Empty 20", "Open Top Empty 40", "Open Top Empty 45",
+    "Reefer Full 20", "Reefer Full 40", "Reefer Full 45",
+    "Reefer Empty 20", "Reefer Empty 40", "Reefer Empty 45",
+    "Isotank Full 20", "Isotank Full 40", "Isotank Full 45",
+    "Isotank Empty 20", "Isotank Empty 40", "Isotank Empty 45",
+    "Over Dimention (OOG) 20", "Over Dimention (OOG) 40", "Over Dimention (OOG) 45",
+    "Uncontainerized Cargo",
+]
+
 MAP_KONTAINER_PBM = {
     # Dry (DRY / GP / DC / HQ / HC)
     "20 DRY FULL": "Dry Full 20",
@@ -208,8 +223,8 @@ def cek_login_tim() -> bool:
 
     if st.session_state.get("autentikasi_berhasil"):
         return True
-
-    st.title("WEB RICO GANTENG")
+        
+    st.info("Rico Ganteng Pacanya Eunsoo")
     st.title("Auto-Input Laporan Bongkar Muat (PT. PBM)")
     st.info("Aplikasi ini dilindungi sandi tim. Masukkan sandi akses untuk melanjutkan.")
     with st.form("form_login_tim"):
@@ -261,14 +276,31 @@ def proses_dokumen_ai(file_bytes: bytes, filename: str, api_key: str) -> dict:
     else:
         raise ValueError("Format file tidak didukung. Unggah PDF, Excel (.xlsx/.xls), atau Gambar.")
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=contents,
-        config={
-            "response_mime_type": "application/json",
-            "response_schema": DokumenKontainer,
-        },
-    )
+    response = None
+    error_terakhir = None
+    for model_cadangan in ["gemini-3.5-flash-lite", "gemini-3-flash", "gemini-2.5-flash-lite"]:
+        for percobaan in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=model_cadangan,
+                    contents=contents,
+                    config={
+                        "response_mime_type": "application/json",
+                        "response_schema": DokumenKontainer,
+                    },
+                )
+                break
+            except Exception as e:
+                error_terakhir = e
+                if any(k in str(e).upper() for k in ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"]):
+                    time.sleep(2 * (percobaan + 1))
+                    continue
+                raise
+        if response is not None:
+            break
+    if response is None:
+        raise error_terakhir
+
     data = json.loads(response.text)
 
     for k in ["name_of_vessel", "voyage", "shipping_line", "arrival", "departure", "service"]:
@@ -353,7 +385,12 @@ def buat_nama_sheet_valid(vessel: str, voyage: str) -> str:
     return nama[:31]
 
 
-def isi_template_excel(hasil: dict, template_path: str, meta_manual: dict) -> bytes:
+def isi_template_excel(
+    hasil: dict,
+    template_path: str,
+    meta_manual: dict,
+    hide_baris_kosong: bool = True,
+) -> bytes:
     wb = openpyxl.load_workbook(template_path)
     ws = wb["Template Master"] if "Template Master" in wb.sheetnames else wb.active
 
@@ -408,11 +445,16 @@ def isi_template_excel(hasil: dict, template_path: str, meta_manual: dict) -> by
         if label_sel in label_header and label_header[label_sel]:
             ws.cell(row=row_idx, column=start_col, value=label_header[label_sel])
 
-        elif label_sel in hasil["rekap"]:
-            vals = hasil["rekap"][label_sel]
+        elif label_sel in KATEGORI_PBM_URUT:
+            vals = hasil["rekap"].get(label_sel, {})
+            total_baris = 0
             for offset, field in enumerate(urutan_kolom, start=start_col):
-                angka = vals[field]
+                angka = vals.get(field, 0)
+                total_baris += angka
                 ws.cell(row=row_idx, column=offset, value=angka if angka != 0 else None)
+
+            # Sembunyikan baris kategori yang tidak memiliki realisasi (0)
+            ws.row_dimensions[row_idx].hidden = bool(hide_baris_kosong and total_baris == 0)
 
         elif label_sel == "GRAND TOTAL":
             sel_bawah = ws.cell(row=row_idx + 1, column=start_col + 1)
@@ -505,7 +547,36 @@ if "hasil_rbm" in st.session_state:
         f"**Service:** `{bersihkan_teks(service) or hdr_ai.get('service') or '-'}`"
     )
 
-    df_preview = pd.DataFrame.from_dict(hasil["rekap"], orient="index")
+    opt_col1, opt_col2 = st.columns(2)
+    with opt_col1:
+        hide_baris_kosong = st.checkbox(
+            "Sembunyikan baris kategori kosong (0) pada Excel & Preview",
+            value=True,
+        )
+    with opt_col2:
+        hide_kolom_kosong = st.checkbox(
+            "Sembunyikan kolom kosong (0) pada tabel Preview Web",
+            value=True,
+        )
+
+    data_tabel_urut = {
+        kat: hasil["rekap"].get(
+            kat,
+            {
+                "disch_n": 0, "disch_y": 0, "load_n": 0, "load_y": 0,
+                "trans_disch_n": 0, "trans_disch_y": 0, "trans_load_n": 0, "trans_load_y": 0,
+                "shift_land_n": 0, "shift_land_y": 0, "shift_unland_n": 0, "shift_unland_y": 0,
+            },
+        )
+        for kat in KATEGORI_PBM_URUT
+    }
+    df_preview = pd.DataFrame.from_dict(data_tabel_urut, orient="index")
+
+    if hide_baris_kosong:
+        df_preview = df_preview[df_preview.sum(axis=1) > 0]
+    if hide_kolom_kosong and not df_preview.empty:
+        df_preview = df_preview.loc[:, df_preview.sum(axis=0) > 0]
+
     st.dataframe(df_preview, use_container_width=True)
 
     meta_manual = {
@@ -518,7 +589,12 @@ if "hasil_rbm" in st.session_state:
     }
 
     if os.path.exists(template_file):
-        excel_bytes = isi_template_excel(hasil, template_file, meta_manual)
+        excel_bytes = isi_template_excel(
+            hasil,
+            template_file,
+            meta_manual,
+            hide_baris_kosong=hide_baris_kosong,
+        )
         nama_kapal_file = (bersihkan_teks(vessel) or hdr_ai.get("name_of_vessel") or "REPORT").replace(" ", "_")
         st.download_button(
             label="Download Hasil Laporan PBM (.xlsx)",
