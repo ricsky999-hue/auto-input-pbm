@@ -1,0 +1,501 @@
+import io
+import json
+import os
+import openpyxl
+import pandas as pd
+import streamlit as st
+from pydantic import BaseModel
+from google import genai
+from google.genai import types
+
+# ==========================================
+# 1. SKEMA DATA & KAMUS PEMETAAN PBM
+# ==========================================
+class BarisLaporan(BaseModel):
+    size_type_status: str
+    disch_y: int
+    disch_t: int
+    total_disch_box: int
+    total_disch_teus: int
+    load_y: int
+    load_t: int
+    total_load_box: int
+    total_load_teus: int
+    trans_disch: int
+    trans_load: int
+    total_trans_box: int
+    total_trans_teus: int
+    shift_landed: int
+    shift_unlanded: int
+    total_shift_box: int
+    total_shift_teus: int
+    hatch_palka: int
+
+
+class DokumenKontainer(BaseModel):
+    name_of_vessel: str = ""
+    voyage: str = ""
+    shipping_line: str = ""
+    arrival: str = ""
+    departure: str = ""
+    service: str = ""
+    rows: list[BarisLaporan]
+    grand_total_box: int
+    grand_total_teus: int
+
+
+MAP_KONTAINER_PBM = {
+    # Dry
+    "20 DRY FULL": "Dry Full 20",
+    "40 DRY FULL": "Dry Full 40",
+    "40 HQ FULL": "Dry Full 40",
+    "40 HC FULL": "Dry Full 40",
+    "45 DRY FULL": "Dry Full 45",
+    "45 HQ FULL": "Dry Full 45",
+    "45 HC FULL": "Dry Full 45",
+    "20 DRY EMPTY": "Dry Empty 20",
+    "40 DRY EMPTY": "Dry Empty 40",
+    "45 DRY EMPTY": "Dry Empty 45",
+    # Flat Rack (FR / FLT)
+    "20 FR FULL": "Flat Rack Full 20",
+    "40 FR FULL": "Flat Rack Full 40",
+    "45 FR FULL": "Flat Rack Full 45",
+    "20 FLT FULL": "Flat Rack Full 20",
+    "40 FLT FULL": "Flat Rack Full 40",
+    "45 FLT FULL": "Flat Rack Full 45",
+    "20 FR EMPTY": "Flat Rack Empty 20",
+    "40 FR EMPTY": "Flat Rack Empty 40",
+    "45 FR EMPTY": "Flat Rack Empty 45",
+    "20 FLT EMPTY": "Flat Rack Empty 20",
+    "40 FLT EMPTY": "Flat Rack Empty 40",
+    "45 FLT EMPTY": "Flat Rack Empty 45",
+    # Open Top (OT / OPT)
+    "20 OT FULL": "Open Top Full 20",
+    "40 OT FULL": "Open Top Full 40",
+    "45 OT FULL": "Open Top Full 45",
+    "20 OPT FULL": "Open Top Full 20",
+    "40 OPT FULL": "Open Top Full 40",
+    "45 OPT FULL": "Open Top Full 45",
+    "40 OT EMPTY": "Open Top Empty 40",
+    "45 OT EMPTY": "Open Top Empty 45",
+    "40 OPT EMPTY": "Open Top Empty 40",
+    "45 OPT EMPTY": "Open Top Empty 45",
+    # Reefer (RFR / RF / REF)
+    "20 RFR FULL": "Reefer Full 20",
+    "20 RF FULL": "Reefer Full 20",
+    "20 REF FULL": "Reefer Full 20",
+    "40 RFR FULL": "Reefer Full 40",
+    "40 RF FULL": "Reefer Full 40",
+    "40 REF FULL": "Reefer Full 40",
+    "45 RFR FULL": "Reefer Full 45",
+    "45 RF FULL": "Reefer Full 45",
+    "45 REF FULL": "Reefer Full 45",
+    "20 RFR EMPTY": "Reefer Empty 20",
+    "20 RF EMPTY": "Reefer Empty 20",
+    "20 REF EMPTY": "Reefer Empty 20",
+    "40 RFR EMPTY": "Reefer Empty 40",
+    "40 RF EMPTY": "Reefer Empty 40",
+    "40 REF EMPTY": "Reefer Empty 40",
+    "45 RFR EMPTY": "Reefer Empty 45",
+    "45 RF EMPTY": "Reefer Empty 45",
+    "45 REF EMPTY": "Reefer Empty 45",
+    # Isotank (TNK / TK / ISO)
+    "20 TNK FULL": "Isotank Full 20",
+    "20 TK FULL": "Isotank Full 20",
+    "40 TNK FULL": "Isotank Full 40",
+    "40 TK FULL": "Isotank Full 40",
+    "45 TNK FULL": "Isotank Full 45",
+    "45 TK FULL": "Isotank Full 45",
+    "20 TNK EMPTY": "Isotank Empty 20",
+    "20 TK EMPTY": "Isotank Empty 20",
+    "20 OT EMPTY": "Isotank Empty 20",
+    "20 OPT EMPTY": "Isotank Empty 20",
+    "40 TNK EMPTY": "Isotank Empty 40",
+    "40 TK EMPTY": "Isotank Empty 40",
+    "40 HQ EMPTY": "Isotank Empty 40",
+    "40 HC EMPTY": "Isotank Empty 40",
+    "45 TNK EMPTY": "Isotank Empty 45",
+    "45 TK EMPTY": "Isotank Empty 45",
+    "45 HQ EMPTY": "Isotank Empty 45",
+    "45 HC EMPTY": "Isotank Empty 45",
+    # Over Dimension (OOG / FLTOOG / OTOOG)
+    "20 OOG FULL": "Over Dimention (OOG) 20",
+    "40 OOG FULL": "Over Dimention (OOG) 40",
+    "45 OOG FULL": "Over Dimention (OOG) 45",
+    "20 OOG EMPTY": "Over Dimention (OOG) 20",
+    "40 OOG EMPTY": "Over Dimention (OOG) 40",
+    "45 OOG EMPTY": "Over Dimention (OOG) 45",
+    "20 FLTOOG FULL": "Over Dimention (OOG) 20",
+    "40 FLTOOG FULL": "Over Dimention (OOG) 40",
+    "45 FLTOOG FULL": "Over Dimention (OOG) 45",
+    "20 FLTOOG EMPTY": "Over Dimention (OOG) 20",
+    "40 FLTOOG EMPTY": "Over Dimention (OOG) 40",
+    "45 FLTOOG EMPTY": "Over Dimention (OOG) 45",
+    "20 OTOOG FULL": "Over Dimention (OOG) 20",
+    "40 OTOOG FULL": "Over Dimention (OOG) 40",
+    "45 OTOOG FULL": "Over Dimention (OOG) 45",
+    # Uncontainerized Cargo
+    "UNCONTAINERIZED": "Uncontainerized Cargo",
+    "UNCONTAINERIZED CARGO": "Uncontainerized Cargo",
+    "BREAKBULK": "Uncontainerized Cargo",
+    "BBK": "Uncontainerized Cargo",
+}
+
+
+def petakan_kode_kontainer(raw_kode: str) -> str:
+    bersih = (
+        raw_kode.replace("'", "")
+        .replace("’", "")
+        .replace('"', "")
+        .replace("-", " ")
+        .strip()
+        .upper()
+    )
+    bersih = " ".join(bersih.split())
+    if bersih in MAP_KONTAINER_PBM:
+        return MAP_KONTAINER_PBM[bersih]
+
+    alias_tipe = {
+        "GP": "DRY", "DC": "DRY", "DV": "DRY", "STD": "DRY",
+        "FLT": "FR", "FLATRACK": "FR",
+        "OPT": "OT", "OPENTOP": "OT",
+        "RF": "RFR", "REF": "RFR", "REEFER": "RFR",
+        "TK": "TNK", "ISO": "TNK", "TANK": "TNK", "ISOTANK": "TNK",
+        "OD": "OOG",
+    }
+    alias_status = {
+        "MT": "EMPTY", "MTY": "EMPTY", "EMPT": "EMPTY",
+        "FL": "FULL", "FCL": "FULL",
+    }
+    tokens = bersih.split()
+    tokens_norm = [alias_status.get(alias_tipe.get(t, t), alias_tipe.get(t, t)) for t in tokens]
+    kunci_norm = " ".join(tokens_norm)
+    if kunci_norm in MAP_KONTAINER_PBM:
+        return MAP_KONTAINER_PBM[kunci_norm]
+
+    # Deteksi otomatis semua variasi OOG (FLTOOG, FROOG, OTOOG, FLT OOG, dll.)
+    size = next((t for t in tokens_norm if t in {"20", "40", "45"}), None)
+    if size and any("OOG" in t or t == "OD" for t in tokens_norm):
+        return f"Over Dimention (OOG) {size}"
+
+    # Deteksi otomatis Uncontainerized / Breakbulk
+    if any(k in bersih for k in ["UNCONTAINER", "BREAKBULK", "BBK"]):
+        return "Uncontainerized Cargo"
+
+    raise ValueError(f"Kode kontainer '{bersih}' belum terdaftar di MAP_KONTAINER_PBM.")
+
+
+# ==========================================
+# 2. HELPER KONFIGURASI SERVER & LOGIN TIM
+# ==========================================
+def ambil_konfigurasi(nama_key: str) -> str:
+    try:
+        if nama_key in st.secrets:
+            return str(st.secrets[nama_key]).strip()
+    except Exception:
+        pass
+    return os.environ.get(nama_key, "").strip()
+
+
+def cek_login_tim() -> bool:
+    sandi_server = ambil_konfigurasi("APP_PASSWORD")
+    if not sandi_server:
+        return True
+
+    if st.session_state.get("autentikasi_berhasil"):
+        return True
+
+    st.title("Auto-Input Laporan Bongkar Muat (PT. PBM)")
+    st.info("Aplikasi ini dilindungi sandi tim. Masukkan sandi akses untuk melanjutkan.")
+    with st.form("form_login_tim"):
+        sandi_input = st.text_input("Sandi Akses Tim", type="password")
+        submit = st.form_submit_button("Masuk", type="primary")
+        if submit:
+            if sandi_input == sandi_server:
+                st.session_state["autentikasi_berhasil"] = True
+                st.rerun()
+            else:
+                st.error("Sandi salah. Silakan periksa kembali atau hubungi admin tim.")
+    return False
+
+
+# ==========================================
+# 3. FUNGSI EKSTRAKSI AI (PDF & EXCEL MULTI-SHEET)
+# ==========================================
+def proses_dokumen_ai(file_bytes: bytes, filename: str, api_key: str) -> dict:
+    client = genai.Client(api_key=api_key)
+    ext = filename.lower().split(".")[-1]
+
+    prompt = (
+        "Ekstrak informasi kapal dan seluruh baris rincian kontainer dari laporan RBM ini. "
+        "Aturan penting: "
+        "1. Jika terdapat beberapa sheet/tabel dan salah satunya berisi angka 0 semua, abaikan tabel kosong tersebut dan ambil tabel yang berisi angka realisasi. "
+        "2. Petakan metadata kapal: Vessel ID -> name_of_vessel, SHIPPING atau Owner -> shipping_line, Route -> service. "
+        "3. Abaikan baris 'Total' dan 'Grand Total' pada array 'rows', masukkan angkanya ke grand_total_box dan grand_total_teus. "
+        "4. Salin nilai kolom Hatch/Palka (merged) ke setiap baris item."
+    )
+
+    if ext in ["pdf", "png", "jpg", "jpeg"]:
+        mime_map = {
+            "pdf": "application/pdf",
+            "png": "image/png",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+        }
+        contents = [types.Part.from_bytes(data=file_bytes, mime_type=mime_map[ext]), prompt]
+    elif ext in ["xlsx", "xls"]:
+        semua_sheet = pd.read_excel(io.BytesIO(file_bytes), sheet_name=None, header=None)
+        gabungan_csv = []
+        for nama_sheet, df_sheet in semua_sheet.items():
+            df_bersih = df_sheet.dropna(how="all").dropna(axis=1, how="all")
+            if not df_bersih.empty:
+                gabungan_csv.append(
+                    f"=== SHEET: {nama_sheet} ===\n{df_bersih.to_csv(index=False, header=False)}"
+                )
+        contents = [f"{prompt}\n\nData Excel:\n" + "\n\n".join(gabungan_csv)]
+    else:
+        raise ValueError("Format file tidak didukung. Unggah PDF, Excel (.xlsx/.xls), atau Gambar.")
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=contents,
+        config={
+            "response_mime_type": "application/json",
+            "response_schema": DokumenKontainer,
+        },
+    )
+    data = json.loads(response.text)
+
+    rekap = {}
+    tot_disch_box = tot_disch_teus = 0
+    tot_load_box = tot_load_teus = 0
+    tot_trans_box = tot_trans_teus = 0
+    tot_shift_box = tot_shift_teus = 0
+    tot_shift_land_box = tot_shift_unland_box = 0
+    hatch_cover = 0
+
+    for r in data["rows"]:
+        target = petakan_kode_kontainer(r["size_type_status"])
+
+        if target not in rekap:
+            rekap[target] = {
+                "disch_n": 0, "disch_y": 0, "load_n": 0, "load_y": 0,
+                "trans_disch_n": 0, "trans_disch_y": 0, "trans_load_n": 0, "trans_load_y": 0,
+                "shift_land_n": 0, "shift_land_y": 0, "shift_unland_n": 0, "shift_unland_y": 0,
+            }
+
+        # Konversi Hazard T -> N dan Y -> Y
+        rekap[target]["disch_n"] += r["disch_t"]
+        rekap[target]["disch_y"] += r["disch_y"]
+        rekap[target]["load_n"] += r["load_t"]
+        rekap[target]["load_y"] += r["load_y"]
+        rekap[target]["trans_disch_n"] += r["trans_disch"]
+        rekap[target]["trans_load_n"] += r["trans_load"]
+        rekap[target]["shift_land_n"] += r["shift_landed"]
+        rekap[target]["shift_unland_n"] += r["shift_unlanded"]
+
+        tot_disch_box += r["total_disch_box"]
+        tot_disch_teus += r["total_disch_teus"]
+        tot_load_box += r["total_load_box"]
+        tot_load_teus += r["total_load_teus"]
+        tot_trans_box += r["total_trans_box"]
+        tot_trans_teus += r["total_trans_teus"]
+        tot_shift_box += r["total_shift_box"]
+        tot_shift_teus += r["total_shift_teus"]
+        tot_shift_land_box += r["shift_landed"]
+        tot_shift_unland_box += r["shift_unlanded"]
+        hatch_cover = r["hatch_palka"]
+
+    hitung_box = tot_disch_box + tot_load_box + tot_trans_box + tot_shift_box
+    hitung_teus = tot_disch_teus + tot_load_teus + tot_trans_teus + tot_shift_teus
+    if hitung_box != data["grand_total_box"] or hitung_teus != data["grand_total_teus"]:
+        raise ValueError(
+            f"Validasi Gagal! Hitungan ({hitung_box} Box / {hitung_teus} TEUs) tidak sama dengan "
+            f"Grand Total dokumen ({data['grand_total_box']} Box / {data['grand_total_teus']} TEUs)."
+        )
+
+    return {
+        "header": data,
+        "rekap": rekap,
+        "summary": {
+            "Total Discharge": (tot_disch_box, tot_disch_teus),
+            "Total Loading": (tot_load_box, tot_load_teus),
+            "Total Transhipment": (tot_trans_box, None),
+            "Total Shifting Landed": (tot_shift_land_box, tot_shift_teus),
+            "Total Shifting Unlanded": (tot_shift_unland_box, None),
+            "Hatch Cover": (hatch_cover, None),
+        },
+    }
+
+
+# ==========================================
+# 4. FUNGSI TULIS KE FILE EXCEL (.xlsx)
+# ==========================================
+def isi_template_excel(hasil: dict, template_path: str, meta_manual: dict) -> bytes:
+    wb = openpyxl.load_workbook(template_path)
+    ws = wb["Template Master"] if "Template Master" in wb.sheetnames else wb.active
+
+    label_col = 1
+    for r in range(1, min(30, ws.max_row + 1)):
+        for c in [1, 2]:
+            val = str(ws.cell(row=r, column=c).value or "").strip()
+            if val in ["Dry Full 20", "Name Of Vessel"]:
+                label_col = c
+                break
+
+    start_col = label_col + 2
+    for r in range(1, min(25, ws.max_row + 1)):
+        n_cols = [
+            c for c in range(1, ws.max_column + 1)
+            if str(ws.cell(row=r, column=c).value or "").strip().upper() == "N"
+        ]
+        if len(n_cols) >= 4:
+            start_col = min(n_cols)
+            break
+
+    hdr = {**hasil["header"], **{k: v for k, v in meta_manual.items() if v}}
+    label_header = {
+        "Name Of Vessel": hdr.get("name_of_vessel", ""),
+        "Voyage": hdr.get("voyage", ""),
+        "Shipping Line": hdr.get("shipping_line", ""),
+        "Arrival": hdr.get("arrival", ""),
+        "Depature": hdr.get("departure", ""),
+        "Departure": hdr.get("departure", ""),
+        "Service": hdr.get("service", ""),
+    }
+
+    urutan_kolom = [
+        "disch_n", "disch_y", "load_n", "load_y",
+        "trans_disch_n", "trans_disch_y", "trans_load_n", "trans_load_y",
+        "shift_land_n", "shift_land_y", "shift_unland_n", "shift_unland_y",
+    ]
+
+    for row_idx in range(1, ws.max_row + 1):
+        label_sel = str(ws.cell(row=row_idx, column=label_col).value or "").strip()
+
+        if label_sel in label_header and label_header[label_sel]:
+            ws.cell(row=row_idx, column=start_col, value=label_header[label_sel])
+
+        elif label_sel in hasil["rekap"]:
+            vals = hasil["rekap"][label_sel]
+            for offset, field in enumerate(urutan_kolom, start=start_col):
+                angka = vals[field]
+                if field == "load_y" and vals["load_n"] > 0:
+                    ws.cell(row=row_idx, column=offset, value=angka)
+                else:
+                    ws.cell(row=row_idx, column=offset, value=angka if angka != 0 else None)
+
+        elif label_sel in hasil["summary"]:
+            box_val, teus_val = hasil["summary"][label_sel]
+            if ws.cell(row=row_idx, column=start_col).data_type != "f":
+                ws.cell(row=row_idx, column=start_col, value=box_val)
+            if teus_val is not None and ws.cell(row=row_idx, column=start_col + 1).data_type != "f":
+                ws.cell(row=row_idx, column=start_col + 1, value=teus_val)
+
+    output_buffer = io.BytesIO()
+    wb.save(output_buffer)
+    return output_buffer.getvalue()
+
+
+# ==========================================
+# 5. ANTARMUKA WEB (STREAMLIT CLOUD READY)
+# ==========================================
+st.set_page_config(page_title="Auto Input Laporan PBM", layout="wide")
+
+if not cek_login_tim():
+    st.stop()
+
+st.title("Auto-Input Summary of Disch & Loading Report (PT. PBM)")
+
+api_key_server = ambil_konfigurasi("GEMINI_API_KEY")
+
+with st.sidebar:
+    st.header("Status & Pengaturan")
+    if api_key_server:
+        api_key_aktif = api_key_server
+        st.success("Gemini API Key aktif dari server.")
+    else:
+        api_key_aktif = st.text_input("Gemini API Key", type="password")
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    default_template = os.path.join(base_dir, "template_pbm.xlsx")
+    template_file = st.text_input("Path Template Excel", value=default_template)
+
+    if st.session_state.get("autentikasi_berhasil"):
+        if st.button("Keluar (Logout)"):
+            st.session_state["autentikasi_berhasil"] = False
+            st.rerun()
+
+st.subheader("1. Data Header Kapal (Otomatis terisi jika ada di file RBM)")
+col1, col2, col3 = st.columns(3)
+with col1:
+    vessel = st.text_input("Name Of Vessel")
+    voyage = st.text_input("Voyage")
+with col2:
+    shipping_line = st.text_input("Shipping Line")
+    arrival = st.text_input("Arrival")
+with col3:
+    departure = st.text_input("Departure")
+    service = st.text_input("Service")
+
+st.subheader("2. Upload Dokumen RBM Shipping Line (PDF / Excel / Gambar)")
+uploaded_file = st.file_uploader(
+    "Pilih file laporan bongkar muat",
+    type=["pdf", "xlsx", "xls", "png", "jpg", "jpeg"],
+)
+
+if uploaded_file and st.button("Proses Dokumen RBM", type="primary"):
+    if not api_key_aktif:
+        st.error("Gemini API Key belum diatur di server maupun panel sebelah kiri.")
+    else:
+        with st.spinner("AI sedang membaca RBM, mencocokkan kategori, dan memvalidasi total..."):
+            try:
+                hasil = proses_dokumen_ai(uploaded_file.read(), uploaded_file.name, api_key_aktif)
+                st.session_state["hasil_rbm"] = hasil
+                st.success(
+                    f"Ekstraksi & Validasi Berhasil! Grand Total terverifikasi: "
+                    f"{hasil['header']['grand_total_box']} Box | {hasil['header']['grand_total_teus']} TEUs"
+                )
+            except Exception as e:
+                st.error(f"Terjadi kesalahan: {e}")
+
+if "hasil_rbm" in st.session_state:
+    hasil = st.session_state["hasil_rbm"]
+    hdr_ai = hasil["header"]
+
+    st.info(
+        f"**Metadata Kapal:** `{vessel or hdr_ai.get('name_of_vessel') or '-'}` | "
+        f"**Voyage:** `{voyage or hdr_ai.get('voyage') or '-'}` | "
+        f"**Shipping Line:** `{shipping_line or hdr_ai.get('shipping_line') or '-'}` | "
+        f"**Arrival:** `{arrival or hdr_ai.get('arrival') or '-'}` | "
+        f"**Departure:** `{departure or hdr_ai.get('departure') or '-'}` | "
+        f"**Service:** `{service or hdr_ai.get('service') or '-'}`"
+    )
+
+    df_preview = pd.DataFrame.from_dict(hasil["rekap"], orient="index")
+    st.dataframe(df_preview, use_container_width=True)
+
+    meta_manual = {
+        "name_of_vessel": vessel,
+        "voyage": voyage,
+        "shipping_line": shipping_line,
+        "arrival": arrival,
+        "departure": departure,
+        "service": service,
+    }
+
+    if os.path.exists(template_file):
+        excel_bytes = isi_template_excel(hasil, template_file, meta_manual)
+        nama_kapal_file = (vessel or hdr_ai.get("name_of_vessel") or "REPORT").replace(" ", "_")
+        st.download_button(
+            label="Download Hasil Laporan PBM (.xlsx)",
+            data=excel_bytes,
+            file_name=f"SUMMARY_PBM_{nama_kapal_file}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
+    else:
+        st.warning(
+            f"File template tidak ditemukan di '{template_file}'. "
+            f"Pastikan file 'template_pbm.xlsx' berada di folder yang sama dengan app.py."
+        )
