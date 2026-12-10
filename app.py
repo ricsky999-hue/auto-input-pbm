@@ -1,4 +1,3 @@
-import hashlib
 import io
 import json
 import os
@@ -250,8 +249,7 @@ def proses_dokumen_ai(file_bytes: bytes, filename: str, api_key: str) -> dict:
         "Ekstrak informasi kapal dan seluruh baris rincian kontainer dari laporan RBM ini. "
         "Aturan penting: "
         "1. Jika terdapat beberapa sheet/tabel dan salah satunya berisi angka 0 semua, abaikan tabel kosong tersebut dan ambil tabel yang berisi angka realisasi. "
-        "2. Petakan metadata kapal: Vessel ID -> name_of_vessel, SHIPPING atau Owner -> shipping_line, Route -> service, "
-        "Arrival / ETA / ATA -> arrival, Departure / Depature / ETD / ATD -> departure. "
+        "2. Petakan metadata kapal: Vessel ID -> name_of_vessel, SHIPPING atau Owner -> shipping_line, Route -> service. "
         "3. Abaikan baris 'Total' dan 'Grand Total' pada array 'rows', masukkan angkanya ke grand_total_box dan grand_total_teus. "
         "4. Salin nilai kolom Hatch/Palka (merged) ke setiap baris item."
     )
@@ -488,7 +486,7 @@ def isi_template_excel(
             if sel_box.data_type != "f":
                 sel_box.value = box_val
 
-    # Sapu seluruh baris antara Dry Full 20 hingga tepat sebelum GRAND TOTAL
+    # Pengaman tambahan: sapu semua baris antara Dry Full 20 hingga tepat sebelum GRAND TOTAL
     if row_awal_tabel is not None and row_grand_total is not None:
         for r in range(row_awal_tabel, row_grand_total):
             total_r = sum(
@@ -517,7 +515,7 @@ if not cek_login_tim():
     st.stop()
 
 st.title("Auto-Input Summary of Disch & Loading Report (PT. PBM)")
-st.caption("Versi 2.2 • Auto-Isi Header Saat Drag File & Auto-Hide Baris/Kolom Kosong")
+st.caption("Versi 2.1 • Auto-Hide Baris/Kolom Kosong & Auto-Retry AI")
 
 api_key_server = ambil_konfigurasi("GEMINI_API_KEY")
 
@@ -538,89 +536,51 @@ with st.sidebar:
             st.session_state["autentikasi_berhasil"] = False
             st.rerun()
 
-# Inisialisasi state kolom header kapal agar siap diisi otomatis
-HEADER_KEYS = {
-    "input_vessel": "name_of_vessel",
-    "input_voyage": "voyage",
-    "input_shipping_line": "shipping_line",
-    "input_arrival": "arrival",
-    "input_departure": "departure",
-    "input_service": "service",
-}
-for state_key in HEADER_KEYS:
-    st.session_state.setdefault(state_key, "")
+st.subheader("1. Data Header Kapal (Otomatis terisi jika ada di file RBM)")
+col1, col2, col3 = st.columns(3)
+with col1:
+    vessel = st.text_input("Name Of Vessel")
+    voyage = st.text_input("Voyage")
+with col2:
+    shipping_line = st.text_input("Shipping Line")
+    arrival = st.text_input("Arrival")
+with col3:
+    departure = st.text_input("Departure")
+    service = st.text_input("Service")
 
-# ==========================================
-# LANGKAH 1: DRAG & DROP FILE RBM (LANGSUNG PROSES)
-# ==========================================
-st.subheader("1. Drag & Drop Dokumen RBM Shipping Line (PDF / Excel / Gambar)")
+st.subheader("2. Upload Dokumen RBM Shipping Line (PDF / Excel / Gambar)")
 uploaded_file = st.file_uploader(
-    "Tarik dan lepaskan file RBM ke kotak di bawah ini (otomatis membaca & mengisi header kapal)",
+    "Pilih file laporan bongkar muat",
     type=["pdf", "xlsx", "xls", "png", "jpg", "jpeg"],
 )
 
-if uploaded_file is not None:
-    file_bytes = uploaded_file.getvalue()
-    file_sig = (
-        uploaded_file.name,
-        uploaded_file.size,
-        hashlib.md5(file_bytes).hexdigest(),
-    )
+if uploaded_file and st.button("Proses Dokumen RBM", type="primary"):
+    if not api_key_aktif:
+        st.error("Gemini API Key belum diatur di server maupun panel sebelah kiri.")
+    else:
+        with st.spinner("AI sedang membaca RBM, mencocokkan kategori, dan memvalidasi total..."):
+            try:
+                hasil = proses_dokumen_ai(uploaded_file.read(), uploaded_file.name, api_key_aktif)
+                st.session_state["hasil_rbm"] = hasil
+                st.success(
+                    f"Ekstraksi & Validasi Berhasil! Grand Total terverifikasi: "
+                    f"{hasil['header']['grand_total_box']} Box | {hasil['header']['grand_total_teus']} TEUs"
+                )
+            except Exception as e:
+                st.error(f"Terjadi kesalahan: {e}")
 
-    col_btn1, col_btn2 = st.columns([1, 4])
-    with col_btn1:
-        proses_ulang = st.button("Proses Ulang File")
-
-    file_baru_masuk = st.session_state.get("last_file_sig") != file_sig
-
-    if file_baru_masuk or proses_ulang:
-        if not api_key_aktif:
-            st.warning("Masukkan Gemini API Key di panel sebelah kiri agar file yang baru di-drag langsung diproses.")
-        else:
-            with st.spinner("Membaca file RBM dan mengisi kolom header kapal secara otomatis..."):
-                try:
-                    hasil = proses_dokumen_ai(file_bytes, uploaded_file.name, api_key_aktif)
-                    st.session_state["hasil_rbm"] = hasil
-                    st.session_state["last_file_sig"] = file_sig
-
-                    # Isi otomatis ke-6 kolom header kapal di layar
-                    hdr_ekstrak = hasil["header"]
-                    for state_key, field_hdr in HEADER_KEYS.items():
-                        st.session_state[state_key] = hdr_ekstrak.get(field_hdr, "")
-
-                    st.success(
-                        f"File '{uploaded_file.name}' berhasil diproses! Grand Total: "
-                        f"{hdr_ekstrak['grand_total_box']} Box | {hdr_ekstrak['grand_total_teus']} TEUs"
-                    )
-                except Exception as e:
-                    st.session_state["last_file_sig"] = file_sig
-                    st.error(f"Terjadi kesalahan saat membaca file: {e}")
-else:
-    st.session_state.pop("last_file_sig", None)
-
-# ==========================================
-# LANGKAH 2: DATA HEADER KAPAL (TERISI OTOMATIS & BISA DIEDIT)
-# ==========================================
-st.subheader("2. Data Header Kapal (Terisi Otomatis — Silakan Koreksi Jika Perlu)")
-col1, col2, col3 = st.columns(3)
-with col1:
-    vessel = st.text_input("Name Of Vessel", key="input_vessel")
-    voyage = st.text_input("Voyage", key="input_voyage")
-with col2:
-    shipping_line = st.text_input("Shipping Line", key="input_shipping_line")
-    arrival = st.text_input("Arrival", key="input_arrival")
-with col3:
-    departure = st.text_input("Departure", key="input_departure")
-    service = st.text_input("Service", key="input_service")
-
-# ==========================================
-# LANGKAH 3: PRATINJAU TABEL & DOWNLOAD EXCEL
-# ==========================================
 if "hasil_rbm" in st.session_state:
     hasil = st.session_state["hasil_rbm"]
     hdr_ai = hasil["header"]
 
-    st.subheader("3. Pratinjau Rekap & Unduh Laporan PBM (.xlsx)")
+    st.info(
+        f"**Metadata Kapal:** `{bersihkan_teks(vessel) or hdr_ai.get('name_of_vessel') or '-'}` | "
+        f"**Voyage:** `{bersihkan_teks(voyage) or hdr_ai.get('voyage') or '-'}` | "
+        f"**Shipping Line:** `{bersihkan_teks(shipping_line) or hdr_ai.get('shipping_line') or '-'}` | "
+        f"**Arrival:** `{bersihkan_teks(arrival) or hdr_ai.get('arrival') or '-'}` | "
+        f"**Departure:** `{bersihkan_teks(departure) or hdr_ai.get('departure') or '-'}` | "
+        f"**Service:** `{bersihkan_teks(service) or hdr_ai.get('service') or '-'}`"
+    )
 
     opt_col1, opt_col2 = st.columns(2)
     with opt_col1:
