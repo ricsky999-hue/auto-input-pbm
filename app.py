@@ -402,4 +402,276 @@ def isi_template_excel(
     ws = wb["Template Master"] if "Template Master" in wb.sheetnames else wb.active
 
     label_col = 1
-    for r in range(1, min(30, ws.max_row +
+    for r in range(1, min(30, ws.max_row + 1)):
+        for c in [1, 2]:
+            val = str(ws.cell(row=r, column=c).value or "").strip()
+            if val in ["Dry Full 20", "Name Of Vessel"]:
+                label_col = c
+                break
+
+    start_col = label_col + 2
+    for r in range(1, min(25, ws.max_row + 1)):
+        n_cols = [
+            c for c in range(1, ws.max_column + 1)
+            if str(ws.cell(row=r, column=c).value or "").strip().upper() == "N"
+        ]
+        if len(n_cols) >= 4:
+            start_col = min(n_cols)
+            break
+
+    hdr = {
+        **hasil["header"],
+        **{k: bersihkan_teks(v) for k, v in meta_manual.items() if bersihkan_teks(v)},
+    }
+
+    nama_sheet_baru = buat_nama_sheet_valid(
+        hdr.get("name_of_vessel", ""), hdr.get("voyage", "")
+    )
+    if nama_sheet_baru:
+        ws.title = nama_sheet_baru
+
+    label_header = {
+        "Name Of Vessel": hdr.get("name_of_vessel", ""),
+        "Voyage": hdr.get("voyage", ""),
+        "Shipping Line": hdr.get("shipping_line", ""),
+        "Arrival": hdr.get("arrival", ""),
+        "Depature": hdr.get("departure", ""),
+        "Departure": hdr.get("departure", ""),
+        "Service": hdr.get("service", ""),
+    }
+
+    urutan_kolom = [
+        "disch_n", "disch_y", "load_n", "load_y",
+        "trans_disch_n", "trans_disch_y", "trans_load_n", "trans_load_y",
+        "shift_land_n", "shift_land_y", "shift_unland_n", "shift_unland_y",
+    ]
+
+    rekap_norm = {
+        normalisasi_label_kategori(k): v for k, v in hasil["rekap"].items()
+    }
+    kategori_norm_set = {normalisasi_label_kategori(k) for k in KATEGORI_PBM_URUT}
+
+    row_awal_tabel = None
+    row_grand_total = None
+    total_per_kolom = [0] * len(urutan_kolom)
+
+    for row_idx in range(1, ws.max_row + 1):
+        label_sel = str(ws.cell(row=row_idx, column=label_col).value or "").strip()
+        label_norm = normalisasi_label_kategori(label_sel)
+
+        if label_sel in label_header and label_header[label_sel]:
+            ws.cell(row=row_idx, column=start_col, value=label_header[label_sel])
+
+        elif label_norm in kategori_norm_set:
+            if row_awal_tabel is None:
+                row_awal_tabel = row_idx
+            vals = rekap_norm.get(label_norm, {})
+            total_baris = 0
+            for idx_k, field in enumerate(urutan_kolom):
+                col_pos = start_col + idx_k
+                angka = vals.get(field, 0)
+                total_baris += angka
+                total_per_kolom[idx_k] += angka
+                ws.cell(row=row_idx, column=col_pos, value=angka if angka != 0 else None)
+
+            ws.row_dimensions[row_idx].hidden = bool(hide_baris_kosong and total_baris == 0)
+
+        elif label_sel == "GRAND TOTAL":
+            row_grand_total = row_idx
+            sel_bawah = ws.cell(row=row_idx + 1, column=start_col + 1)
+            if sel_bawah.data_type == "f":
+                sel_bawah.value = None
+
+        elif label_sel in hasil["summary"]:
+            box_val, _ = hasil["summary"][label_sel]
+            sel_box = ws.cell(row=row_idx, column=start_col)
+            if sel_box.data_type != "f":
+                sel_box.value = box_val
+
+    # Sapu seluruh baris antara Dry Full 20 hingga tepat sebelum GRAND TOTAL
+    if row_awal_tabel is not None and row_grand_total is not None:
+        for r in range(row_awal_tabel, row_grand_total):
+            total_r = sum(
+                ws.cell(row=r, column=start_col + i).value or 0
+                for i in range(len(urutan_kolom))
+                if isinstance(ws.cell(row=r, column=start_col + i).value, (int, float))
+            )
+            ws.row_dimensions[r].hidden = bool(hide_baris_kosong and total_r == 0)
+
+    # Opsional: sembunyikan kolom kegiatan yang kosong (0) pada Excel
+    for idx_k, tot_k in enumerate(total_per_kolom):
+        col_letter = openpyxl.utils.get_column_letter(start_col + idx_k)
+        ws.column_dimensions[col_letter].hidden = bool(hide_kolom_kosong and tot_k == 0)
+
+    output_buffer = io.BytesIO()
+    wb.save(output_buffer)
+    return output_buffer.getvalue()
+
+
+# ==========================================
+# 5. ANTARMUKA WEB (STREAMLIT CLOUD READY)
+# ==========================================
+st.set_page_config(page_title="Auto Input Laporan PBM", layout="wide")
+
+if not cek_login_tim():
+    st.stop()
+
+st.title("Auto-Input Summary of Disch & Loading Report (PT. PBM)")
+st.caption("Versi 2.2 • Auto-Isi Header Saat Drag File & Auto-Hide Baris/Kolom Kosong")
+
+api_key_server = ambil_konfigurasi("GEMINI_API_KEY")
+
+with st.sidebar:
+    st.header("Status & Pengaturan")
+    if api_key_server:
+        api_key_aktif = api_key_server
+        st.success("Gemini API Key aktif dari server.")
+    else:
+        api_key_aktif = st.text_input("Gemini API Key", type="password")
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    default_template = os.path.join(base_dir, "template_pbm.xlsx")
+    template_file = st.text_input("Path Template Excel", value=default_template)
+
+    if st.session_state.get("autentikasi_berhasil"):
+        if st.button("Keluar (Logout)"):
+            st.session_state["autentikasi_berhasil"] = False
+            st.rerun()
+
+# Inisialisasi state kolom header kapal agar siap diisi otomatis
+HEADER_KEYS = {
+    "input_vessel": "name_of_vessel",
+    "input_voyage": "voyage",
+    "input_shipping_line": "shipping_line",
+    "input_arrival": "arrival",
+    "input_departure": "departure",
+    "input_service": "service",
+}
+for state_key in HEADER_KEYS:
+    st.session_state.setdefault(state_key, "")
+
+st.subheader("1. Drag & Drop Dokumen RBM Shipping Line (PDF / Excel / Gambar)")
+uploaded_file = st.file_uploader(
+    "Tarik dan lepaskan file RBM ke kotak di bawah ini (otomatis membaca & mengisi header kapal)",
+    type=["pdf", "xlsx", "xls", "png", "jpg", "jpeg"],
+)
+
+if uploaded_file is not None:
+    file_bytes = uploaded_file.getvalue()
+    file_sig = (
+        uploaded_file.name,
+        uploaded_file.size,
+        hashlib.md5(file_bytes).hexdigest(),
+    )
+
+    col_btn1, col_btn2 = st.columns([1, 4])
+    with col_btn1:
+        proses_ulang = st.button("Proses Ulang File")
+
+    file_baru_masuk = st.session_state.get("last_file_sig") != file_sig
+
+    if file_baru_masuk or proses_ulang:
+        if not api_key_aktif:
+            st.warning("Masukkan Gemini API Key di panel sebelah kiri agar file yang baru di-drag langsung diproses.")
+        else:
+            with st.spinner("Membaca file RBM dan mengisi kolom header kapal secara otomatis..."):
+                try:
+                    hasil = proses_dokumen_ai(file_bytes, uploaded_file.name, api_key_aktif)
+                    st.session_state["hasil_rbm"] = hasil
+                    st.session_state["last_file_sig"] = file_sig
+
+                    # Isi otomatis ke-6 kolom header kapal di layar
+                    hdr_ekstrak = hasil["header"]
+                    for state_key, field_hdr in HEADER_KEYS.items():
+                        st.session_state[state_key] = hdr_ekstrak.get(field_hdr, "")
+
+                    st.success(
+                        f"File '{uploaded_file.name}' berhasil diproses! Grand Total: "
+                        f"{hdr_ekstrak['grand_total_box']} Box | {hdr_ekstrak['grand_total_teus']} TEUs"
+                    )
+                except Exception as e:
+                    st.session_state["last_file_sig"] = file_sig
+                    st.error(f"Terjadi kesalahan saat membaca file: {e}")
+else:
+    st.session_state.pop("last_file_sig", None)
+
+st.subheader("2. Data Header Kapal (Terisi Otomatis — Silakan Koreksi Jika Perlu)")
+col1, col2, col3 = st.columns(3)
+with col1:
+    vessel = st.text_input("Name Of Vessel", key="input_vessel")
+    voyage = st.text_input("Voyage", key="input_voyage")
+with col2:
+    shipping_line = st.text_input("Shipping Line", key="input_shipping_line")
+    arrival = st.text_input("Arrival", key="input_arrival")
+with col3:
+    departure = st.text_input("Departure", key="input_departure")
+    service = st.text_input("Service", key="input_service")
+
+if "hasil_rbm" in st.session_state:
+    hasil = st.session_state["hasil_rbm"]
+    hdr_ai = hasil["header"]
+
+    st.subheader("3. Pratinjau Rekap & Unduh Laporan PBM (.xlsx)")
+
+    opt_col1, opt_col2 = st.columns(2)
+    with opt_col1:
+        hide_baris_kosong = st.checkbox(
+            "Sembunyikan baris kategori kosong (0) di Excel & Web",
+            value=True,
+        )
+    with opt_col2:
+        hide_kolom_excel = st.checkbox(
+            "Sembunyikan kolom kegiatan kosong (0) di Excel juga",
+            value=False,
+        )
+
+    data_tabel_urut = {
+        kat: hasil["rekap"].get(
+            kat,
+            {
+                "disch_n": 0, "disch_y": 0, "load_n": 0, "load_y": 0,
+                "trans_disch_n": 0, "trans_disch_y": 0, "trans_load_n": 0, "trans_load_y": 0,
+                "shift_land_n": 0, "shift_land_y": 0, "shift_unland_n": 0, "shift_unland_y": 0,
+            },
+        )
+        for kat in KATEGORI_PBM_URUT
+    }
+    df_preview = pd.DataFrame.from_dict(data_tabel_urut, orient="index")
+
+    if hide_baris_kosong:
+        df_preview = df_preview[df_preview.sum(axis=1) > 0]
+    if not df_preview.empty:
+        df_preview = df_preview.loc[:, df_preview.sum(axis=0) > 0]
+
+    st.dataframe(df_preview, use_container_width=True)
+
+    meta_manual = {
+        "name_of_vessel": vessel,
+        "voyage": voyage,
+        "shipping_line": shipping_line,
+        "arrival": arrival,
+        "departure": departure,
+        "service": service,
+    }
+
+    if os.path.exists(template_file):
+        excel_bytes = isi_template_excel(
+            hasil,
+            template_file,
+            meta_manual,
+            hide_baris_kosong=hide_baris_kosong,
+            hide_kolom_kosong=hide_kolom_excel,
+        )
+        nama_kapal_file = (bersihkan_teks(vessel) or hdr_ai.get("name_of_vessel") or "REPORT").replace(" ", "_")
+        st.download_button(
+            label="Download Hasil Laporan PBM (.xlsx)",
+            data=excel_bytes,
+            file_name=f"SUMMARY_PBM_{nama_kapal_file}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
+    else:
+        st.warning(
+            f"File template tidak ditemukan di '{template_file}'. "
+            f"Pastikan file 'template_pbm.xlsx' berada di folder yang sama dengan app.py."
+        )
