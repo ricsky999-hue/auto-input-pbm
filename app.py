@@ -503,6 +503,24 @@ def isi_template_excel(
         col_letter = openpyxl.utils.get_column_letter(start_col + idx_k)
         ws.column_dimensions[col_letter].hidden = bool(hide_kolom_kosong and tot_k == 0)
 
+    # Rapikan lebar 12 kolom N/Y agar ringkas seperti laporan awal
+    for idx_k in range(len(urutan_kolom)):
+        col_letter = openpyxl.utils.get_column_letter(start_col + idx_k)
+        if not ws.column_dimensions[col_letter].hidden:
+            ws.column_dimensions[col_letter].width = 6.5
+
+    # Kunci layout cetak agar seluruh tabel muat dalam 1 halaman Landscape
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 1
+    ws.views.sheetView[0].view = "normal"
+
+    output_buffer = io.BytesIO()
+    wb.save(output_buffer)
+    return output_buffer.getvalue()
+    
     output_buffer = io.BytesIO()
     wb.save(output_buffer)
     return output_buffer.getvalue()
